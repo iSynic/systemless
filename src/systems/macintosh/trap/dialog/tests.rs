@@ -26973,3 +26973,86 @@ fn te_hilite_region_bands_produce_inversion_points() {
     // An insertion point highlights nothing.
     assert_eq!(TrapDispatcher::region_from_bands(&[]), (None, Vec::new()));
 }
+
+#[test]
+fn fill_dialog_content_rect_tiles_cgrafport_back_pixpat_over_dctb() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let screen_base = bus.alloc((160 * 120) as u32);
+    bus.write_bytes(screen_base, &vec![0xEE; 160 * 120]);
+    bus.write_long(0x0824, screen_base);
+    disp.screen_mode = (screen_base, 160, 160, 120, 8);
+
+    disp.device_clut.fill([0, 0, 0]);
+    disp.device_clut.set_entry(0, [0xFFFF, 0xFFFF, 0xFFFF]);
+    disp.device_clut.set_entry(10, [0xAAAA, 0x0000, 0x0000]);
+    disp.device_clut.set_entry(20, [0x0000, 0xAAAA, 0x0000]);
+    disp.device_clut.set_entry(42, [0x7777, 0x7777, 0x7777]);
+    disp.device_clut.set_entry(255, [0, 0, 0]);
+
+    let mut dlog = build_test_dlog((10, 20, 90, 140), 1961, 0);
+    dlog[10] = 1; // visible
+    let ditl = build_test_ditl_item(0x88, (10, 10, 30, 80), b"Label");
+    let mut dctb = Vec::with_capacity(16);
+    dctb.extend_from_slice(&0u32.to_be_bytes()); // ctSeed
+    dctb.extend_from_slice(&0u16.to_be_bytes()); // ctFlags
+    dctb.extend_from_slice(&0u16.to_be_bytes()); // 1 entry
+    dctb.extend_from_slice(&0u16.to_be_bytes()); // wContentColor
+    dctb.extend_from_slice(&0x7777u16.to_be_bytes());
+    dctb.extend_from_slice(&0x7777u16.to_be_bytes());
+    dctb.extend_from_slice(&0x7777u16.to_be_bytes());
+
+    disp.install_test_resource(&mut bus, *b"DLOG", 1960, &dlog);
+    disp.install_test_resource(&mut bus, *b"DITL", 1961, &ditl);
+    disp.install_test_resource(&mut bus, *b"dctb", 1960, &dctb);
+    bus.write_long(TEST_SP, 0xFFFF_FFFF);
+    bus.write_long(TEST_SP + 4, 0);
+    bus.write_word(TEST_SP + 8, 1960);
+    disp.dispatch_dialog(true, 0x17C, &mut cpu, &mut bus)
+        .unwrap()
+        .unwrap();
+    let dialog_ptr = bus.read_long(TEST_SP + 10);
+    assert_ne!(dialog_ptr, 0);
+
+    // Install a compiled 2x2 8-bit checkerboard 'ppat' in CGrafPort.bkPixPat (+32).
+    let pp_record = bus.alloc(128);
+    let pp_handle = bus.alloc(4);
+    bus.write_long(pp_handle, pp_record);
+    bus.write_word(pp_record, 1); // patType = 1 (full-color)
+    bus.write_long(pp_record + 2, 28); // patMap offset
+    bus.write_long(pp_record + 6, 78); // patData offset
+    let map = pp_record + 28;
+    bus.write_word(map + 4, 0x8002); // rowBytes = 2, pixMap flag
+    bus.write_word(map + 6, 0); // top
+    bus.write_word(map + 8, 0); // left
+    bus.write_word(map + 10, 2); // bottom
+    bus.write_word(map + 12, 2); // right
+    bus.write_word(map + 32, 8); // pixelSize = 8
+    bus.write_long(map + 42, 82); // pmTable offset
+    bus.write_bytes(pp_record + 78, &[0, 1, 1, 0]);
+    let table = pp_record + 82;
+    bus.write_long(table, 0); // ctSeed
+    bus.write_word(table + 4, 0); // ctFlags
+    bus.write_word(table + 6, 1); // ctSize = 1 (2 entries)
+    bus.write_word(table + 8, 0);
+    bus.write_word(table + 10, 0xAAAA);
+    bus.write_word(table + 12, 0x0000);
+    bus.write_word(table + 14, 0x0000);
+    bus.write_word(table + 16, 1);
+    bus.write_word(table + 18, 0x0000);
+    bus.write_word(table + 20, 0xAAAA);
+    bus.write_word(table + 22, 0x0000);
+
+    // Mark as CGrafPort (portVersion top 2 bits) and bind bkPixPat.
+    bus.write_word(dialog_ptr + 6, 0xC000);
+    bus.write_long(dialog_ptr + 32, pp_handle);
+
+    let bounds = (10, 20, 90, 140);
+    disp.fill_dialog_content_rect(&mut bus, dialog_ptr, bounds, (20, 30, 24, 34));
+
+    let pixel = |v: u32, h: u32| bus.read_byte(screen_base + v * 160 + h);
+    // Port-local (10, 10) -> (0, 0) = 10; (10, 11) -> (0, 1) = 20; (11, 10) -> (1, 0) = 20.
+    assert_eq!(pixel(20, 30), 10);
+    assert_eq!(pixel(20, 31), 20);
+    assert_eq!(pixel(21, 30), 20);
+    assert_eq!(pixel(21, 31), 10);
+}

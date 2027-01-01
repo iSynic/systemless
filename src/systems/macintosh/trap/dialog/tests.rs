@@ -27056,3 +27056,75 @@ fn fill_dialog_content_rect_tiles_cgrafport_back_pixpat_over_dctb() {
     assert_eq!(pixel(21, 30), 20);
     assert_eq!(pixel(21, 31), 10);
 }
+
+#[test]
+fn modal_dialog_skips_static_text_reimage_when_app_already_painted_dialog() {
+    let run_case = |app_painted: bool| -> usize {
+        let (mut disp, mut cpu, mut bus) = setup();
+        let screen_base = bus.alloc((160 * 120) as u32);
+        bus.write_bytes(screen_base, &vec![0xFF; 160 * 120]);
+        bus.write_long(0x0824, screen_base);
+        disp.screen_mode = (screen_base, 160, 160, 120, 8);
+
+        let mut dlog = build_test_dlog((10, 10, 110, 150), 1971, 0);
+        dlog[10] = 1; // visible
+        let ditl = build_test_ditl_items(&[
+            (4, (70, 10, 90, 60), b"OK"),
+            (0x88, (10, 10, 30, 100), b"Score 100"),
+        ]);
+        disp.install_test_resource(&mut bus, *b"DLOG", 1970, &dlog);
+        disp.install_test_resource(&mut bus, *b"DITL", 1971, &ditl);
+
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_long(TEST_SP, 0xFFFF_FFFF);
+        bus.write_long(TEST_SP + 4, 0);
+        bus.write_word(TEST_SP + 8, 1970);
+        disp.dispatch_dialog(true, 0x17C, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+        let dialog_ptr = bus.read_long(TEST_SP + 10);
+        assert_ne!(dialog_ptr, 0);
+
+        if app_painted {
+            disp.dialogs_drawn_by_app.insert(dialog_ptr);
+        }
+
+        // Fill the statText region with black so any white re-imaged glyphs stand out.
+        for y in 20u32..40 {
+            for x in 20u32..110 {
+                bus.write_byte(screen_base + y * 160 + x, 0xFF);
+            }
+        }
+        disp.port_draw_states.insert(
+            dialog_ptr,
+            PortDrawState {
+                fg_color: (0xFFFF, 0xFFFF, 0xFFFF),
+                ..Default::default()
+            },
+        );
+
+        let item_hit_ptr = bus.alloc(2);
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_long(TEST_SP, item_hit_ptr);
+        bus.write_long(TEST_SP + 4, 0);
+        disp.dispatch_dialog(true, 0x191, &mut cpu, &mut bus)
+            .unwrap()
+            .unwrap();
+
+        let white = TrapDispatcher::nearest_palette_index(&disp.device_clut, [0xFFFF; 3]);
+        (20u32..40)
+            .flat_map(|y| (20u32..110).map(move |x| (x, y)))
+            .filter(|&(x, y)| bus.read_byte(screen_base + y * 160 + x) == white)
+            .count()
+    };
+
+    assert_eq!(
+        run_case(true),
+        0,
+        "ModalDialog must not re-image statText over an app-painted dialog"
+    );
+    assert!(
+        run_case(false) > 0,
+        "ModalDialog still re-images statText when the app has not called DrawDialog"
+    );
+}

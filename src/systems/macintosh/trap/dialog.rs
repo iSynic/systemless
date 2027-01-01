@@ -15064,13 +15064,15 @@ impl super::TrapDispatcher {
                                 true,
                                 true,
                             );
-                        } else if !game_managed && !is_reentry {
+                        } else if !game_managed && !is_reentry && !app_painted {
                             // GetNewDialog painted this dialog before the
                             // application could set up its port. The ROM
                             // draws items from the update event that the
                             // first ModalDialog pass handles, so text picks up
                             // an RGBForeColor issued on the dialog port in
                             // between (Asterax's white-on-black About box).
+                            // Skip when the app already called DrawDialog and
+                            // styled items itself via SetIText (e.g. Realmz).
                             // DialogMgr.a DItem/DoStatic; IM:I I-415.
                             self.reimage_dialog_static_text_in_port_color(
                                 bus, bounds, &items, dialog_ptr,

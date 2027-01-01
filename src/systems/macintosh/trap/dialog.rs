@@ -7060,6 +7060,45 @@ impl super::TrapDispatcher {
             return;
         }
 
+        // If the dialog's CGrafPort has an explicit BackPixPat installed,
+        // SetIText / EraseRect erases through bkPixPat rather than flattening
+        // back to the dctb content color (IM:V V-72).
+        if dialog_ptr != 0 && (bus.read_word(dialog_ptr.wrapping_add(6)) & 0xC000) != 0 {
+            let bk_pixpat_handle = bus.read_long(dialog_ptr.wrapping_add(32));
+            if let Some(pixpat) = self.decode_raw_pixpat(bus, bk_pixpat_handle) {
+                let (screen_base, row_bytes, screen_width, screen_height, pixel_size) =
+                    self.get_screen_params();
+                if pixel_size == 8 {
+                    let dst_clut = self.screen_port_matching_clut();
+                    let mut mapped = [None::<u8>; 256];
+                    let y0 = top.max(0);
+                    let y1 = bottom.min(screen_height as i16);
+                    let x0 = left.max(0);
+                    let x1 = right.min(screen_width as i16);
+                    for sy in y0..y1 {
+                        let local_y = sy - bounds.0;
+                        let row_addr = screen_base + (sy as u32) * (row_bytes as u32);
+                        for sx in x0..x1 {
+                            let local_x = sx - bounds.1;
+                            if let Some(src_idx) =
+                                Self::raw_pixpat_index_at(bus, &pixpat, local_y, local_x)
+                            {
+                                let dst_idx =
+                                    *mapped[usize::from(src_idx)].get_or_insert_with(|| {
+                                        Self::nearest_palette_index(
+                                            &dst_clut,
+                                            pixpat.clut[usize::from(src_idx)],
+                                        )
+                                    });
+                                bus.write_byte(row_addr + (sx as u32), dst_idx);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
         if let Some((red, green, blue)) = self.window_semantic_color(bus, dialog_ptr, 0) {
             let (screen_base, row_bytes, screen_width, screen_height, pixel_size) =
                 self.get_screen_params();

@@ -2878,3 +2878,100 @@ fn sound_manager_pascal_traps_leave_oserr_in_d0() {
     assert_eq!(bus.read_word(sp + 8), 0);
     assert_eq!(cpu.read_reg(Register::D0), 0, "SndDoImmediate noErr in D0");
 }
+
+#[test]
+fn sndplay_resolves_legacy_format2_buffercmd_header_and_rejects_shifted_extsh() {
+    let (mut disp, mut cpu, mut bus) = setup();
+    let sp = TEST_SP;
+    let chan_ptr = 0x250600;
+    disp.sound_manager
+        .add_channel(SndChannel::new(chan_ptr, false));
+
+    // Legacy SoundEdit format-2 resource whose first command is bufferCmd with
+    // dataOffsetFlag pointing 6 bytes past commands_end (offset 20 instead of 14).
+    // Place 0xFF at shifted offset +20 (compact +26) so a naive encode check
+    // would mistake the shifted address for an extSH header.
+    let (snd_handle, snd_ptr) = alloc_minimal_format2_snd_handle(&mut bus, 2, 128);
+    let compact = snd_ptr + 14;
+    bus.write_word(snd_ptr + 4, 1); // numCommands
+    bus.write_word(snd_ptr + 6, 0x8000 | cmd::BUFFER);
+    bus.write_word(snd_ptr + 8, 0);
+    bus.write_long(snd_ptr + 10, 20); // commands_end + 6
+
+    bus.write_long(compact, 0); // inline samples
+    bus.write_long(compact + 4, 8); // length = 8
+    bus.write_long(compact + 8, crate::sound::OUTPUT_RATE << 16);
+    bus.write_long(compact + 12, 0);
+    bus.write_long(compact + 16, 0);
+    bus.write_byte(compact + 20, 0); // stdSH
+    bus.write_byte(compact + 21, 60);
+    // Byte 4 of inline sample data sits at compact + 26 == (snd_ptr + 20) + 20.
+    bus.write_bytes(
+        compact + 22,
+        &[0x40, 0x80, 0xC0, 0xE0, 0xFF, 0x20, 0x60, 0xA0],
+    );
+
+    bus.write_word(sp, 1); // async = TRUE
+    bus.write_long(sp + 2, snd_handle);
+    bus.write_long(sp + 6, chan_ptr);
+    bus.write_word(sp + 10, 0xFFFF);
+
+    let result = disp.dispatch_sound(true, 0x005, &mut cpu, &mut bus);
+
+    assert!(result.unwrap().is_ok());
+    assert_eq!(bus.read_word(sp + 10), 0);
+    assert_eq!(
+        disp.sound_manager.mix_frame(8),
+        vec![0x40, 0x80, 0xC0, 0xE0, 0xFF, 0x20, 0x60, 0xA0]
+    );
+}
+
+#[test]
+fn buffercmd_extsh_ignores_malformed_channel_count_and_oversized_payload() {
+    let (mut disp, _cpu, mut bus) = setup();
+    let chan_ptr = 0x250800;
+    disp.sound_manager
+        .add_channel(SndChannel::new(chan_ptr, false));
+
+    let header = bus.alloc(80);
+    bus.write_long(header, 0); // inline
+    bus.write_long(header + 4, 99); // invalid channel count (> 8)
+    bus.write_long(header + 8, crate::sound::OUTPUT_RATE << 16);
+    bus.write_byte(header + 20, 0xFF); // extSH
+    bus.write_long(header + 22, 16); // numFrames
+    bus.write_word(header + 48, 8); // sampleSize
+
+    disp.execute_sound_command(
+        &mut bus,
+        chan_ptr,
+        SndCommand {
+            cmd: cmd::BUFFER,
+            param1: 0,
+            param2: header,
+        },
+    );
+    assert!(!disp
+        .sound_manager
+        .find_channel(chan_ptr)
+        .expect("channel exists")
+        .is_playing());
+
+    // Valid channel count and sample size, but huge numFrames (> 32 MiB cap).
+    bus.write_long(header + 4, 2);
+    bus.write_long(header + 22, 0x1000_0000);
+    bus.write_word(header + 48, 16);
+    disp.execute_sound_command(
+        &mut bus,
+        chan_ptr,
+        SndCommand {
+            cmd: cmd::BUFFER,
+            param1: 0,
+            param2: header,
+        },
+    );
+    assert!(!disp
+        .sound_manager
+        .find_channel(chan_ptr)
+        .expect("channel exists")
+        .is_playing());
+}

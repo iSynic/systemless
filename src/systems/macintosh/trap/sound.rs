@@ -1837,7 +1837,11 @@ impl super::TrapDispatcher {
                 let num_channels = bus.read_long(header_addr + 4) as usize;
                 let num_frames = bus.read_long(header_addr + 22) as usize;
                 let sample_size = bus.read_word(header_addr + 48) as usize;
-                if num_frames == 0 || num_channels == 0 {
+                if num_frames == 0 || num_channels == 0 || num_channels > 8 {
+                    return;
+                }
+                let bytes_per_sample = sample_size / 8;
+                if !matches!(sample_size, 8 | 16) || bytes_per_sample == 0 {
                     return;
                 }
                 let data_addr = if sample_ptr != 0 {
@@ -1845,8 +1849,15 @@ impl super::TrapDispatcher {
                 } else {
                     header_addr + 64
                 };
-                let bytes_per_sample = sample_size / 8;
-                let total_bytes = num_channels * num_frames * bytes_per_sample;
+                let Some(total_bytes) = num_channels
+                    .checked_mul(num_frames)
+                    .and_then(|v| v.checked_mul(bytes_per_sample))
+                else {
+                    return;
+                };
+                if total_bytes == 0 || total_bytes > 32 * 1024 * 1024 {
+                    return;
+                }
                 // Read raw interleaved data
                 let mut raw = vec![0u8; total_bytes];
                 for (i, byte) in raw.iter_mut().enumerate() {
@@ -2104,9 +2115,10 @@ impl super::TrapDispatcher {
                 cmd_word &= !0x8000;
             }
 
-            // Format 2 with first command being soundCmd: convert to bufferCmd.
+            // Format 2 with first command being soundCmd or bufferCmd: convert soundCmd to
+            // bufferCmd and resolve legacy SoundEdit +6 data offsets pointing past commands_end.
             // Reference: executor sound.cpp lines 375-378
-            if format == 2 && i == 0 && cmd_word == sound::cmd::SOUND {
+            if format == 2 && i == 0 && matches!(cmd_word, sound::cmd::SOUND | sound::cmd::BUFFER) {
                 cmd_word = sound::cmd::BUFFER;
                 if was_data_offset {
                     param2 = self
@@ -2179,18 +2191,47 @@ impl super::TrapDispatcher {
             let header_fits = bus
                 .get_alloc_size(snd_ptr)
                 .is_none_or(|size| header_offset.saturating_add(minimum_size) <= size);
-            let standard_data_fits = encode != 0
-                || bus.read_long(header) != 0
-                || bus.get_alloc_size(snd_ptr).is_none_or(|size| {
-                    header_offset
-                        .saturating_add(22)
-                        .saturating_add(bus.read_long(header + 4))
-                        <= size
-                });
-            header_fits
-                && standard_data_fits
-                && bus.read_long(header + 8) != 0
-                && matches!(encode, 0x00 | 0xFE | 0xFF)
+            let payload_valid = match encode {
+                0x00 => {
+                    bus.read_long(header) != 0
+                        || bus.get_alloc_size(snd_ptr).is_none_or(|size| {
+                            header_offset
+                                .checked_add(22)
+                                .and_then(|end| end.checked_add(bus.read_long(header + 4)))
+                                .is_some_and(|end| end <= size)
+                        })
+                }
+                0xFF => {
+                    let num_channels = bus.read_long(header + 4);
+                    let num_frames = bus.read_long(header + 22);
+                    let sample_size = bus.read_word(header + 48);
+                    let bytes_per_sample = (sample_size / 8) as u32;
+                    let fields_ok = num_channels >= 1
+                        && num_channels <= 8
+                        && num_frames > 0
+                        && matches!(sample_size, 8 | 16);
+                    let fits_ok = bus.read_long(header) != 0
+                        || bus.get_alloc_size(snd_ptr).is_none_or(|size| {
+                            num_channels
+                                .checked_mul(num_frames)
+                                .and_then(|v| v.checked_mul(bytes_per_sample))
+                                .and_then(|bytes| header_offset.checked_add(64)?.checked_add(bytes))
+                                .is_some_and(|end| end <= size)
+                        });
+                    fields_ok && fits_ok
+                }
+                0xFE => {
+                    let num_channels = bus.read_long(header + 4);
+                    let num_frames = bus.read_long(header + 22);
+                    let sample_size = bus.read_word(header + 62);
+                    num_channels >= 1
+                        && num_channels <= 2
+                        && num_frames > 0
+                        && matches!(sample_size, 8 | 16)
+                }
+                _ => false,
+            };
+            header_fits && payload_valid && bus.read_long(header + 8) != 0
         };
         if header_is_valid(declared_header) {
             return Some(declared_header);
